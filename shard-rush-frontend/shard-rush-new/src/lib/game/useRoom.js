@@ -1,11 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import PartySocket from "partysocket";
 
-// ============================================================
-// IMPORTANT: Yahan apna Cloudflare Worker URL daalna
-// Deploy karne ke baad milega — abhi placeholder hai
-// ============================================================
-const WORKER_HOST = import.meta.env.VITE_WORKER_HOST || "shard-rush-server.YOUR_USERNAME.workers.dev";
+const WORKER_URL = import.meta.env.VITE_WORKER_HOST
+  ? `wss://${import.meta.env.VITE_WORKER_HOST}`
+  : "wss://shard-rush-server.sunilepili488.workers.dev";
 
 const CODE_CHARS = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
 
@@ -36,7 +33,10 @@ function connIdFor(scope) {
   return id;
 }
 
-/** Live connection to ShardRoom via Cloudflare Worker */
+function openWS(path) {
+  return new WebSocket(`${WORKER_URL}${path}`);
+}
+
 export function useRoom(code, profile, { onKicked, autoStart, capacity, durationSec } = {}) {
   const [state, setState] = useState(null);
   const [seat, setSeat] = useState(0);
@@ -54,19 +54,15 @@ export function useRoom(code, profile, { onKicked, autoStart, capacity, duration
     setStatus("connecting");
     setError("");
 
-    const socket = new PartySocket({
-      host: WORKER_HOST,
-      room: `room-${code}`,
-      id: connIdFor(code),
-      path: "room",
-    });
-    socketRef.current = socket;
+    const connId = connIdFor(code);
+    const ws = openWS(`/room?room=room-${code}&_pk=${connId}`);
+    socketRef.current = ws;
 
-    socket.addEventListener("open", () => {
+    ws.addEventListener("open", () => {
       if (closed) return;
       setStatus("connected");
       const cfg = configRef.current;
-      socket.send(JSON.stringify({
+      ws.send(JSON.stringify({
         type: "hello",
         name: profile?.name?.trim() || "Player",
         avatarSeed: profile?.avatarSeed,
@@ -74,45 +70,36 @@ export function useRoom(code, profile, { onKicked, autoStart, capacity, duration
       }));
     });
 
-    socket.addEventListener("message", (evt) => {
+    ws.addEventListener("message", (evt) => {
       if (closed) return;
       try {
         const msg = JSON.parse(evt.data);
-        if (msg.type === "state") {
-          setState(msg);
-        } else if (msg.type === "you") {
-          setSeat(msg.seat);
-        } else if (msg.type === "scores") {
+        if (msg.type === "state") setState(msg);
+        else if (msg.type === "you") setSeat(msg.seat);
+        else if (msg.type === "scores") {
           setState((prev) =>
             prev
               ? { ...prev, players: prev.players.map((p) => ({ ...p, ...(msg.players.find((x) => x.seat === p.seat) || {}) })) }
               : prev
           );
-        } else if (msg.type === "kicked") {
-          kickedRef.current?.();
-        } else if (msg.type === "error") {
-          setError(msg.message || "Something went wrong.");
-        }
+        } else if (msg.type === "kicked") kickedRef.current?.();
+        else if (msg.type === "error") setError(msg.message || "Something went wrong.");
       } catch {}
     });
 
-    socket.addEventListener("error", () => {
-      if (!closed) setStatus("error");
-    });
-
-    socket.addEventListener("close", () => {
-      if (!closed) setStatus("idle");
-    });
+    ws.addEventListener("error", () => { if (!closed) setStatus("error"); });
+    ws.addEventListener("close", () => { if (!closed) setStatus("idle"); });
 
     return () => {
       closed = true;
-      socket.close();
+      ws.close();
       socketRef.current = null;
     };
   }, [code]);
 
   useEffect(() => {
     if (!state || !seat || !socketRef.current || !profile) return;
+    if (socketRef.current.readyState !== 1) return;
     socketRef.current.send(JSON.stringify({
       type: "hello",
       name: profile.name?.trim() || "Player",
@@ -121,15 +108,12 @@ export function useRoom(code, profile, { onKicked, autoStart, capacity, duration
   }, [seat, state?.status, profile?.name, profile?.avatarSeed]);
 
   const send = useCallback((msg) => {
-    try {
-      socketRef.current?.send(JSON.stringify(msg));
-    } catch {}
+    try { socketRef.current?.send(JSON.stringify(msg)); } catch {}
   }, []);
 
   return { state, seat, status, error, send };
 }
 
-/** Live connection to matchmaking queue via Cloudflare Worker */
 export function useQueue(scope, profile, capacity, durationSec, onMatched) {
   const [queue, setQueue] = useState({ count: 0, capacity, players: [] });
   const [status, setStatus] = useState("idle");
@@ -149,16 +133,12 @@ export function useQueue(scope, profile, capacity, durationSec, onMatched) {
     if (socketRef.current) return;
     setStatus("searching");
 
-    const socket = new PartySocket({
-      host: WORKER_HOST,
-      room: `queue-${capacity}`,
-      id: connIdFor(`q${capacity}`),
-      path: "queue",
-    });
-    socketRef.current = socket;
+    const connId = connIdFor(`q${capacity}`);
+    const ws = openWS(`/queue?room=queue-${capacity}&_pk=${connId}`);
+    socketRef.current = ws;
 
-    socket.addEventListener("open", () => {
-      socket.send(JSON.stringify({
+    ws.addEventListener("open", () => {
+      ws.send(JSON.stringify({
         type: "hello",
         name: profile?.name?.trim() || "Player",
         avatarSeed: profile?.avatarSeed || 1,
@@ -167,20 +147,21 @@ export function useQueue(scope, profile, capacity, durationSec, onMatched) {
       }));
     });
 
-    socket.addEventListener("message", (evt) => {
+    ws.addEventListener("message", (evt) => {
       try {
         const msg = JSON.parse(evt.data);
-        if (msg.type === "you") {
-          myIdRef.current = msg.id;
-        } else if (msg.type === "queue") {
-          setQueue({ count: msg.count, capacity: msg.capacity, players: msg.players || [] });
-        } else if (msg.type === "matched") {
+        if (msg.type === "you") myIdRef.current = msg.id;
+        else if (msg.type === "queue") setQueue({ count: msg.count, capacity: msg.capacity, players: msg.players || [] });
+        else if (msg.type === "matched") {
           if (msg.ids && myIdRef.current && !msg.ids.includes(myIdRef.current)) return;
           setStatus("matched");
           matchedRef.current?.(msg);
         }
       } catch {}
     });
+
+    ws.addEventListener("error", () => setStatus("idle"));
+    ws.addEventListener("close", () => { if (socketRef.current) setStatus("idle"); });
   }, [capacity, durationSec, profile]);
 
   useEffect(() => () => stop(), [stop]);
